@@ -188,7 +188,45 @@ resource "aws_iam_role_policy" "ecs_task_s3" {
   })
 }
 
-# Policy for Step Functions access
+# Policy for Step Functions access.
+# The backend's POST /api/v1/deployments handler calls states:StartExecution
+# to kick off the deployment pipeline (and the frontier-agents pipeline).
+# Without this the call is denied with AccessDeniedException and the request
+# 500s. Scoped to the two pipelines this control plane owns.
+resource "aws_iam_role_policy" "ecs_task_step_functions" {
+  name = "step-functions-start-execution"
+  role = aws_iam_role.ecs_task.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # StartExecution targets the state machine ARN itself.
+        Sid    = "StartPipelineExecutions"
+        Effect = "Allow"
+        Action = "states:StartExecution"
+        Resource = compact([
+          var.state_machine_arn,
+          var.frontier_agents_state_machine_arn
+        ])
+      },
+      {
+        # Describe/Stop target execution ARNs (stateMachine -> execution).
+        Sid    = "ManagePipelineExecutions"
+        Effect = "Allow"
+        Action = [
+          "states:DescribeExecution",
+          "states:StopExecution"
+        ]
+        Resource = compact([
+          "${replace(var.state_machine_arn, ":stateMachine:", ":execution:")}:*",
+          var.frontier_agents_state_machine_arn != "" ? "${replace(var.frontier_agents_state_machine_arn, ":stateMachine:", ":execution:")}:*" : ""
+        ])
+      }
+    ]
+  })
+}
+
 # Service-approval Path B: backend's create_run calls
 # bedrock-agentcore:InvokeAgentRuntime against the v2 module's runtime.
 # Scoped to runtimes under this account so the backend can't accidentally

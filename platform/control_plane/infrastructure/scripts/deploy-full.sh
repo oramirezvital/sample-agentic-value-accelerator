@@ -136,6 +136,79 @@ if [ -n "$SPANS_POLICY" ] && ! terraform state show aws_cloudwatch_log_resource_
         echo -e "${YELLOW}  Could not import xray_to_cwlogs (continuing).${NC}"
 fi
 
+# X-Ray Transaction Search is a singleton per account+region. On accounts where
+# it's already enabled (Status=ACTIVE), the aws_cloudformation_stack create call
+# fails with AlreadyExists and rolls back. If it already exists and terraform
+# isn't managing it yet, adopt the existing config into the CFN stack via a
+# CloudFormation IMPORT change-set, then bring the stack under terraform state.
+XRAY_STATUS=$(aws xray get-trace-segment-destination --region "$AWS_REGION" --query 'Status' --output text 2>/dev/null || echo "")
+if [ "$XRAY_STATUS" = "ACTIVE" ] && ! terraform state show aws_cloudformation_stack.xray_transaction_search &>/dev/null; then
+    echo "  X-Ray Transaction Search already enabled — adopting into terraform..."
+
+    # Build the stack name the same way main.tf does:
+    #   ${project_name}-cp-${environment}-${last 6 of account id}
+    PROJECT_NAME=$(grep -E '^\s*project_name\s*=' terraform.tfvars 2>/dev/null | head -1 | sed -E 's/.*=\s*"?([^"]*)"?.*/\1/' | tr -d ' ')
+    ENVIRONMENT=$(grep -E '^\s*environment\s*=' terraform.tfvars 2>/dev/null | head -1 | sed -E 's/.*=\s*"?([^"]*)"?.*/\1/' | tr -d ' ')
+    PROJECT_NAME="${PROJECT_NAME:-ava}"
+    ENVIRONMENT="${ENVIRONMENT:-dev}"
+    ACCOUNT_SHORT="${AWS_ACCOUNT: -6}"
+    XRAY_STACK="${PROJECT_NAME}-cp-${ENVIRONMENT}-${ACCOUNT_SHORT}-xray-transaction-search"
+
+    # Clear any leftover stack in a non-adoptable state (e.g. a prior rolled-back
+    # create). It wraps zero real resources, so deleting it won't disable
+    # Transaction Search.
+    XRAY_STACK_STATUS=$(aws cloudformation describe-stacks --stack-name "$XRAY_STACK" --region "$AWS_REGION" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo "")
+    if [ -n "$XRAY_STACK_STATUS" ] && [ "$XRAY_STACK_STATUS" != "CREATE_COMPLETE" ] && [ "$XRAY_STACK_STATUS" != "UPDATE_COMPLETE" ] && [ "$XRAY_STACK_STATUS" != "IMPORT_COMPLETE" ]; then
+        echo "    Removing leftover stack in ${XRAY_STACK_STATUS} state..."
+        aws cloudformation delete-stack --stack-name "$XRAY_STACK" --region "$AWS_REGION" >/dev/null 2>&1
+        aws cloudformation wait stack-delete-complete --stack-name "$XRAY_STACK" --region "$AWS_REGION" 2>/dev/null || true
+        XRAY_STACK_STATUS=""
+    fi
+
+    XRAY_ADOPTED=false
+    if [ "$XRAY_STACK_STATUS" = "CREATE_COMPLETE" ] || [ "$XRAY_STACK_STATUS" = "UPDATE_COMPLETE" ] || [ "$XRAY_STACK_STATUS" = "IMPORT_COMPLETE" ]; then
+        # Stack already exists in a good state — just import it below.
+        XRAY_ADOPTED=true
+    else
+        TMPDIR_XRAY=$(mktemp -d)
+        # Import requires DeletionPolicy: Retain.
+        cat > "$TMPDIR_XRAY/import.json" <<'JSON'
+{"Resources":{"XRayTransactionSearchConfig":{"Type":"AWS::XRay::TransactionSearchConfig","DeletionPolicy":"Retain"}}}
+JSON
+        # Plain template matching main.tf (keeps terraform diff clean afterward).
+        cat > "$TMPDIR_XRAY/plain.json" <<'JSON'
+{"Resources":{"XRayTransactionSearchConfig":{"Type":"AWS::XRay::TransactionSearchConfig"}}}
+JSON
+        if aws cloudformation create-change-set \
+            --stack-name "$XRAY_STACK" \
+            --change-set-name xray-adopt-existing \
+            --change-set-type IMPORT \
+            --template-body "file://$TMPDIR_XRAY/import.json" \
+            --resources-to-import "[{\"ResourceType\":\"AWS::XRay::TransactionSearchConfig\",\"LogicalResourceId\":\"XRayTransactionSearchConfig\",\"ResourceIdentifier\":{\"AccountId\":\"$AWS_ACCOUNT\"}}]" \
+            --region "$AWS_REGION" >/dev/null 2>&1 \
+            && aws cloudformation wait change-set-create-complete --change-set-name xray-adopt-existing --stack-name "$XRAY_STACK" --region "$AWS_REGION" 2>/dev/null \
+            && aws cloudformation execute-change-set --change-set-name xray-adopt-existing --stack-name "$XRAY_STACK" --region "$AWS_REGION" >/dev/null 2>&1 \
+            && aws cloudformation wait stack-import-complete --stack-name "$XRAY_STACK" --region "$AWS_REGION" 2>/dev/null; then
+            # Reset template to the plain form so terraform sees no template diff.
+            aws cloudformation update-stack --stack-name "$XRAY_STACK" --template-body "file://$TMPDIR_XRAY/plain.json" --region "$AWS_REGION" >/dev/null 2>&1 \
+                && aws cloudformation wait stack-update-complete --stack-name "$XRAY_STACK" --region "$AWS_REGION" 2>/dev/null || true
+            XRAY_ADOPTED=true
+        else
+            echo -e "${YELLOW}    Could not adopt existing Transaction Search config (continuing).${NC}"
+        fi
+        rm -rf "$TMPDIR_XRAY"
+    fi
+
+    if [ "$XRAY_ADOPTED" = true ]; then
+        XRAY_STACK_ARN=$(aws cloudformation describe-stacks --stack-name "$XRAY_STACK" --region "$AWS_REGION" --query 'Stacks[0].StackId' --output text 2>/dev/null || echo "")
+        if [ -n "$XRAY_STACK_ARN" ]; then
+            terraform import aws_cloudformation_stack.xray_transaction_search "$XRAY_STACK_ARN" >/dev/null 2>&1 \
+                && echo -e "${GREEN}    Adopted Transaction Search stack into terraform.${NC}" \
+                || echo -e "${YELLOW}    Could not import Transaction Search stack (continuing).${NC}"
+        fi
+    fi
+fi
+
 terraform plan -out=tfplan
 
 echo

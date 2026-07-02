@@ -59,6 +59,14 @@ resource "aws_cognito_user_pool" "this" {
   # MFA configuration (optional, disabled by default)
   mfa_configuration = "OFF"
 
+  # Disable self-service sign-up: only admins can create users.
+  # Without this block AWS defaults allow_admin_create_user_only to false,
+  # which enables public self-registration — flagged by AppSec as a security
+  # risk. Keeping it true keeps the pool compliant across re-deploys.
+  admin_create_user_config {
+    allow_admin_create_user_only = true
+  }
+
   # Deletion protection for production
   deletion_protection = var.environment == "prod" ? "ACTIVE" : "INACTIVE"
 

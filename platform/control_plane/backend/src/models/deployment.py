@@ -57,7 +57,11 @@ VALID_TRANSITIONS = {
     DeploymentStatus.ROLLED_BACK: set(),
     # Legacy transitions for S3-only flow
     DeploymentStatus.PACKAGED:    {DeploymentStatus.DELIVERED, DeploymentStatus.FAILED},
-    DeploymentStatus.DELIVERED:   set(),
+    # DELIVERED -> DEPLOYING once the pipeline starts; -> FAILED if the pipeline
+    # fails to start (e.g. missing states:StartExecution). Without FAILED here
+    # the create_deployment error handler raises "Invalid transition" and the
+    # request 500s with an opaque error instead of a clear message.
+    DeploymentStatus.DELIVERED:   {DeploymentStatus.DEPLOYING, DeploymentStatus.FAILED},
 }
 
 
