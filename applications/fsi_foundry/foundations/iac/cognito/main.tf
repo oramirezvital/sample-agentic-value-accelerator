@@ -48,14 +48,16 @@ resource "aws_cognito_user_pool" "main" {
     require_uppercase = true
   }
 
-  # Allow users to sign up
+  # Disable self-service sign-up: only admins can create users.
+  # Self-registration is flagged by AppSec as a security risk; keep this
+  # true so the pool stays compliant across re-deploys.
   admin_create_user_config {
-    allow_admin_create_user_only = false
+    allow_admin_create_user_only = true
   }
 
   # Use email as username
   username_attributes = ["email"]
-  
+
   auto_verified_attributes = ["email"]
 
   # Account recovery
